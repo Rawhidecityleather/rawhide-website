@@ -18,7 +18,7 @@ import {
   normalizeReceipt, etsyMoney, isEtsyOrder, etsyMissing, etsyConfigured,
   startEtsyConnect, finishEtsyConnect, getEtsyOrders, disconnectEtsy,
   renderEtsyCard, etsyBannerText, EtsyError,
-  parseCsv, parseVariations, ordersFromEtsyCsv, importEtsyCsv, markManualShipped, clearManual,
+  parseCsv, parseVariations, ordersFromEtsyCsv, importEtsyCsv, markManualShipped, clearManual, UNKNOWN_ITEM,
   ETSY_CALLBACK_PATH, ETSY_CONNECT_PATH, ETSY_STYLES, ETSY_SCRIPT,
 } from '../etsy.js';
 import {
@@ -641,10 +641,42 @@ export default async function run() {
     && one.shippingAddress.city === 'Lakeland' && one.shippingAddress.province === 'FL'
     && two.shippingAddress.fullName === 'Sam "Smoke" Ortiz' && three.items[0].quantity === 2
     && three.items[0].name === 'Glove Strap, firefighter' && three.grandTotal === 36);
-  check('the wrong download is refused with what to pick instead',
-    ordersFromEtsyCsv('Sale Date,Order ID,Full Name\n12/08/26,1,Dana').orders.length === 0
-    && /Order Items/.test(ordersFromEtsyCsv('Sale Date,Order ID,Full Name\n12/08/26,1,Dana').problem)
+  check('a file that is not one of Etsy\'s is refused with what to pick instead',
+    ordersFromEtsyCsv('Sale Date,Full Name\n12/08/26,Dana').orders.length === 0
+    && /Order Items/.test(ordersFromEtsyCsv('Sale Date,Full Name\n12/08/26,Dana').problem)
     && /no orders/.test(ordersFromEtsyCsv(HEAD).problem) && /no orders/.test(ordersFromEtsyCsv('').problem));
+
+  // The other download on the same Etsy page: "Orders". One row an order, and
+  // no column saying what was bought.
+  const SUMMARY_HEAD = '"Sale Date","Order ID","Buyer User ID","Full Name","First Name","Last Name","Number of Items",' +
+    '"Payment Method","Date Shipped","Street 1","Street 2","Ship City","Ship State","Ship Zipcode","Ship Country",Currency,' +
+    '"Order Value","Coupon Code","Coupon Details","Discount Amount","Shipping Discount",Shipping,"Sales Tax","Order Total",' +
+    'Status,"Card Processing Fees","Order Net","Adjusted Order Total","Adjusted Card Processing Fees",' +
+    '"Adjusted Net Order Amount",Buyer,"Order Type","Payment Type","InPerson Discount","InPerson Location",SKU';
+  const summaryCsv = [SUMMARY_HEAD,
+    '12/07/26,3311000001,abc,"Dana Reyes",Dana,Reyes,1,"Credit Card",,"12 Engine Co Rd",,Lakeland,FL,33801,"United States",USD,90.00,,,0.00,0.00,0.00,0.00,90.00,,2.95,87.05,0.00,0.00,0.00,"Dana Reyes",online,online_cc,,,',
+    '10/30/26,3311000005,,"Kit <Drink>",Kit,Drink,2,"Credit Card",,"1 County Rd X",Apt 2,"Glenwood City",WI,54013,"United States",USD,185.00,SALE,"% off",37.00,0.00,5.00,0,163.00,,4.93,143.07,0.00,0.00,0.00,"Kit",online,online_cc,,,',
+    '07/15/26,3311000006,jy,"James Boy",James,Boy,1,"Credit Card",07/21/26,"47 Rose ave",,Buffalo,NY,14216,"United States",USD,30.00,X,"% off",4.50,0.00,8.75,0,37.25,,1.37,32.88,0.00,0.00,0.00,"James Boy",online,online_cc,,,"chin strap"',
+    '',
+  ].join('\n');
+  const summary = ordersFromEtsyCsv(summaryCsv);
+  const sOpen = summary.orders.find((o) => o.token === 'etsy-3311000005');
+  const sDone = summary.orders.find((o) => o.token === 'etsy-3311000006');
+  check('the Orders file is read too: one order a row', summary.problem === '' && summary.orders.length === 3
+    && summary.orders.every((o) => isEtsyOrder(o) && o.manual && o.itemsUnknown === true));
+  check('unshipped rows are owed, shipped ones are not',
+    needsShipping(sOpen) && !needsShipping(sDone) && isShipped(sDone) && countsAsSale(sDone));
+  check('the total is value less discount plus shipping, tax left out',
+    sOpen.grandTotal === 153 && sDone.grandTotal === 34.25, sOpen.grandTotal + ' ' + sDone.grandTotal);
+  check('name, street and town come from its own column names',
+    sOpen.shippingAddress.fullName === 'Kit <Drink>' && sOpen.shippingAddress.address1 === '1 County Rd X'
+    && sOpen.shippingAddress.address2 === 'Apt 2' && sOpen.shippingAddress.city === 'Glenwood City'
+    && sOpen.shippingAddress.province === 'WI');
+  check('the item is a stand-in that says so, with the count the file gives',
+    sOpen.items.length === 1 && sOpen.items[0].name === UNKNOWN_ITEM && sOpen.items[0].quantity === 2
+    && /Open the order on Etsy/.test(sOpen.notes));
+  check('a SKU, when there is one, names the item', sDone.items[0].name === 'chin strap');
+  check('and the order still opens on Etsy', sOpen.etsyUrl.endsWith('order_id=3311000005'));
   check('headers match whatever their case or spacing', ordersFromEtsyCsv(' order id , ITEM NAME \n77,Belt').orders[0].token === 'etsy-77');
 
   {
@@ -686,6 +718,29 @@ export default async function run() {
 
     await clearManual(e);
     check('removing them all leaves none', (await getEtsyOrders(e)).orders.length === 0);
+
+    // The Orders file first, narrowed to what is still to ship; then the
+    // Order Items file fills in what to build; then Orders again changes nothing.
+    const openOnly = await importEtsyCsv(e, summaryCsv, { only: needsShipping });
+    check('narrowed to the unshipped: two of the three, both waiting on their items',
+      openOnly.added === 2 && openOnly.open === 2 && openOnly.unknown === 2
+      && (await getEtsyOrders(e)).orders.every(needsShipping));
+    const filled = await importEtsyCsv(e, csv);
+    const dana = (await getEtsyOrders(e)).orders.find((o) => o.token === 'etsy-3311000001');
+    check('the Order Items file then replaces the stand-in with the real lines',
+      filled.updated === 1 && dana.items.length === 2 && dana.items[0].name === 'Leather Radio Strap'
+      && !dana.itemsUnknown && dana.notes === '');
+    const back = await importEtsyCsv(e, summaryCsv);
+    const danaAfter = (await getEtsyOrders(e)).orders.find((o) => o.token === 'etsy-3311000001');
+    check('and the Orders file coming in after does not put the stand-in back',
+      danaAfter.items.length === 2 && danaAfter.items[0].name === 'Leather Radio Strap' && !danaAfter.itemsUnknown
+      && danaAfter.grandTotal === 137 && back.unknown === 2);
+    const unknownHtml = renderDashboard(analyze((await getEtsyOrders(e)).orders, 'all'), {});
+    check('a stand-in order is on the build list with the note saying where to look, escaped',
+      section(unknownHtml, 'build').includes('Etsy order (item not in the file)')
+      && section(unknownHtml, 'build').includes('Open the order on Etsy')
+      && section(unknownHtml, 'queue').includes('Kit &lt;Drink&gt;') && !unknownHtml.includes('Kit <Drink>'));
+    await clearManual(e);
     await e.ETSY.put('manual', '{broken');
     check('a garbled record reads as none rather than failing', (await getEtsyOrders(e)).orders.length === 0);
   }

@@ -528,14 +528,19 @@ This works today, with no key from Etsy. It is the stopgap while Etsy reviews
 the key, and it can stay the way you do it if the key never comes.
 
 1. On Etsy: **Shop Manager → Settings → Options → Download Data**. Under
-   Orders, choose **Order Items** (not "Orders": that one has no item names or
-   options in it) and the month, and download the CSV.
+   Orders, choose **Order Items** and the month, and download the CSV.
 2. On the dashboard, scroll to the **Etsy** card, pick that file, and hit **Add
    to the dashboard**.
 
 The orders are then in the tiles, the build list, the printed sheet, the ship
 queue and All orders, the same as if Etsy were connected.
 
+- **The plain "Orders" file works too, but only halfway.** It is the other
+  choice in the same dropdown, and it says who ordered and how much but not
+  what. Orders from it go on the build list as `Etsy order (item not in the
+  file)` with a note to open the order on Etsy. Add the Order Items file
+  afterwards and the item, the options and the personalization fill in on the
+  same orders. Adding the Orders file again later never takes them back out.
 - **Add a newer file any time.** It updates the orders it mentions and leaves
   the rest alone, so adding December does not drop a November order still on
   the bench. An order that has shipped since the last file flips to Shipped.
@@ -554,8 +559,8 @@ queue and All orders, the same as if Etsy were connected.
 - Once Etsy is connected, an order that is in both is shown once, from Etsy,
   and the file is not needed any more.
 
-It has been tested against the columns Etsy documents for that file, not
-against a real download. If a file is refused or an order reads wrong, the
+The Orders file has been read from a real download (2026-12-10). The Order
+Items file has only been tested against the columns Etsy documents for it. If a file is refused or an order reads wrong, the
 column names are in `CSV_COLUMNS` in `worker/etsy.js`.
 
 ### Connecting Etsy directly (one time)
