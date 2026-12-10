@@ -635,7 +635,20 @@ const CSV_COLUMNS = {
   zip: ['ship zipcode', 'ship zip'],
   country: ['ship country'],
   variations: ['variations'],
+  // The "Orders" download names a few things differently, and has these extra.
+  fullName: ['full name'],
+  street1: ['street 1'],
+  street2: ['street 2'],
+  orderValue: ['order value'],
+  orderShipping: ['shipping'],
+  itemCount: ['number of items'],
+  sku: ['sku'],
 };
+
+/** Stands in for the item on an order read from the "Orders" file, which names none. */
+export const UNKNOWN_ITEM = 'Etsy order (item not in the file)';
+const UNKNOWN_NOTE = 'What to build is not in the file this came from. Open the order on Etsy for the item, ' +
+  'the options and the personalization — or add Etsy\'s "Order Items" file and it fills in here.';
 
 /**
  * Etsy's Order Items CSV as dashboard orders — one row per line item in the
@@ -659,16 +672,21 @@ export function ordersFromEtsyCsv(text) {
   for (const [key, names] of Object.entries(CSV_COLUMNS)) {
     col[key] = header.findIndex((h) => names.includes(h));
   }
-  if (col.orderId < 0 || col.itemName < 0) {
+  if (col.orderId < 0) {
     return {
       orders: [],
-      problem: 'That does not look like Etsy\'s "Order Items" file — it has no ' +
-        (col.orderId < 0 ? 'Order ID' : 'Item Name') + ' column. On Etsy\'s Download Data page, ' +
-        'pick Order Items (not Orders) and download again.',
+      problem: 'That does not look like one of Etsy\'s order files — it has no Order ID column. ' +
+        'On Etsy\'s Download Data page, pick Order Items and download again.',
     };
   }
 
   const at = (row, key) => (col[key] < 0 ? '' : String(row[col[key]] ?? '').trim());
+
+  // No Item Name column: this is the "Orders" download, one row per order,
+  // with who and how much but not what. Still worth having — it puts the
+  // order on the bench with its link to Etsy — and the Order Items file fills
+  // in the rest later. See importEtsyCsv.
+  if (col.itemName < 0) return ordersFromSummaryRows(rows.slice(1), at);
   const byId = new Map();
 
   for (const row of rows.slice(1)) {
@@ -737,17 +755,85 @@ export function ordersFromEtsyCsv(text) {
     : { orders: [], problem: 'That file has no orders in it.' };
 }
 
+/** The "Orders" download: one row an order, no items. See ordersFromEtsyCsv. */
+function ordersFromSummaryRows(rows, at) {
+  const orders = [];
+  const seen = new Set();
+
+  for (const row of rows) {
+    const id = at(row, 'orderId').replace(/[^0-9A-Za-z_-]/g, '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+
+    const value = dollars(at(row, 'orderValue'));
+    const total = Math.max(0, value - dollars(at(row, 'discount'))
+      + dollars(at(row, 'orderShipping')) - dollars(at(row, 'shippingDiscount')));
+    const count = Math.max(1, Math.round(dollars(at(row, 'itemCount'))) || 1);
+    const sku = unescapeHtml(at(row, 'sku'));
+
+    orders.push({
+      source: 'etsy',
+      manual: true,
+      // What marks it as waiting on the Order Items file for its real lines.
+      itemsUnknown: true,
+      token: 'etsy-' + id,
+      invoiceNumber: 'Etsy ' + id,
+      etsyUrl: etsyOrderUrl(id),
+      creationDate: csvDate(at(row, 'saleDate')),
+      status: at(row, 'dateShipped') ? 'Shipped' : 'Processed',
+      paymentStatus: 'Paid',
+      currency: (at(row, 'currency') || 'usd').toLowerCase(),
+      grandTotal: Math.round(total * 100) / 100,
+      refundsAmount: 0,
+      email: '',
+      shippingAddress: {
+        fullName: unescapeHtml(at(row, 'fullName') || at(row, 'shipName') || at(row, 'buyer')),
+        address1: unescapeHtml(at(row, 'street1') || at(row, 'address1')),
+        address2: unescapeHtml(at(row, 'street2') || at(row, 'address2')),
+        city: unescapeHtml(at(row, 'city')),
+        province: at(row, 'state'),
+        postalCode: at(row, 'zip'),
+        country: at(row, 'country'),
+      },
+      items: [{
+        id: 'etsy-unknown',
+        // A SKU is the one hint the file gives about what was bought.
+        name: sku ? clipName(sku) : UNKNOWN_ITEM,
+        quantity: count,
+        price: total / count,
+        totalPrice: total,
+        customFields: [],
+      }],
+      notes: UNKNOWN_NOTE,
+      shipBy: '',
+      trackingNumber: '',
+      trackingUrl: '',
+    });
+  }
+
+  return orders.length
+    ? { orders, problem: '' }
+    : { orders: [], problem: 'That file has no orders in it.' };
+}
+
 /**
  * Adds a file's orders to what is kept. Returns what happened, for the card:
  * how many were new, how many were already there and refreshed, how many of
  * the file's orders are still to ship.
  *
  * An order marked shipped by hand on the dashboard stays shipped even if an
- * older file is uploaded again afterwards.
+ * older file is uploaded again afterwards. And an order whose real lines are
+ * already known keeps them when the "Orders" file, which has none, comes in
+ * after: that file can say it shipped, but not replace what to build with a
+ * placeholder.
+ *
+ * `only` narrows the file to the orders that pass it — the shop asking for
+ * just the ones still to ship, say.
  */
-export async function importEtsyCsv(env, text) {
-  const { orders, problem } = ordersFromEtsyCsv(text);
-  if (problem) return { ok: false, error: problem };
+export async function importEtsyCsv(env, text, { only = null } = {}) {
+  const parsed = ordersFromEtsyCsv(text);
+  if (parsed.problem) return { ok: false, error: parsed.problem };
+  const orders = only ? parsed.orders.filter(only) : parsed.orders;
 
   const existing = await readManual(env);
   const byToken = new Map(existing.orders.map((o) => [o.token, o]));
@@ -757,9 +843,15 @@ export async function importEtsyCsv(env, text) {
   for (const order of orders) {
     const before = byToken.get(order.token);
     if (before) updated += 1; else added += 1;
+
+    let next = order;
+    if (order.itemsUnknown && before && !before.itemsUnknown) {
+      const { itemsUnknown, ...known } = order;
+      next = { ...known, items: before.items, notes: before.notes, grandTotal: before.grandTotal };
+    }
     byToken.set(order.token, before?.shippedHere
-      ? { ...order, status: 'Shipped', shippedHere: before.shippedHere }
-      : order);
+      ? { ...next, status: 'Shipped', shippedHere: before.shippedHere }
+      : next);
   }
 
   await saveManual(env, [...byToken.values()]);
@@ -768,6 +860,8 @@ export async function importEtsyCsv(env, text) {
     added,
     updated,
     open: orders.filter((o) => byToken.get(o.token).status !== 'Shipped').length,
+    // How many of them are still waiting on the Order Items file for what to build.
+    unknown: orders.filter((o) => byToken.get(o.token).itemsUnknown).length,
   };
 }
 
@@ -831,7 +925,8 @@ function renderFileBlock(etsy) {
       <h3>Add Etsy orders from a file</h3>
       <p class="hint">No connection needed. On Etsy: <strong>Shop Manager &rarr; Settings &rarr; Options &rarr;
         Download Data</strong>, choose <strong>Order Items</strong> and the month, and download the CSV. Then pick
-        that file here. The orders go into the tiles, the build list, the ship queue and the order list.
+        that file here. (The plain <em>Orders</em> file works too, but it does not say what was bought, so those
+        orders show without their item or personalization until the Order Items file is added.) The orders go into the tiles, the build list, the ship queue and the order list.
         Add a newer file any time: it updates the orders it mentions and leaves the rest alone.
         <a href="https://www.etsy.com/your/shops/me/download" target="_blank" rel="noopener noreferrer">Open Etsy's download page &nearr;</a></p>
       <div class="panelfoot">
@@ -987,6 +1082,8 @@ export const ETSY_SCRIPT = `
       return post('/dashboard/api/etsy/file', { action: 'add', csv: text });
     }).then(function(data){
       note.textContent = data.added + ' new, ' + data.updated + ' updated, ' + data.open + ' still to ship. Loading…';
+      if (data.unknown) alert(data.unknown + ' of these came from the Orders file, which does not say what was bought. ' +
+        'They are on the build list with a link to Etsy. Add the Order Items file to fill in the item and personalization.');
       location.hash = 'build';
       location.reload();
     }).catch(function(err){
