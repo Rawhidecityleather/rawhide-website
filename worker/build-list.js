@@ -42,6 +42,7 @@
 import { esc, tinyDate, orderShipBy, dueCountdown } from './lib.js';
 import { itemFields, calloutLabel, linkify } from './slip.js';
 import { QUOTE_ITEM_PREFIX, isQuoteId, getQuote } from './quote.js';
+import { isEtsyOrder, etsyOrderLink } from './etsy.js';
 
 /**
  * Quote records read per page load, at most. Each one is a KV read, and more
@@ -124,7 +125,7 @@ export function buildPieces(queue = [], { cashJobs = [], quotes = new Map() } = 
     const items = Array.isArray(order.items) ? order.items : [];
     // The order's own date: orderShipBy over the same items the queue dated
     // it by, so the two cards print the same day for the same order.
-    const due = orderShipBy({ creationDate: order.creationDate, items });
+    const due = orderShipBy({ creationDate: order.creationDate, items, shipBy: order.shipBy });
     const a = order.shippingAddress || order.billingAddress || {};
     const customer = a.fullName || a.name || order.email || '';
 
@@ -300,6 +301,12 @@ function orderCell(piece) {
       }`;
   }
   const order = piece.order;
+  // An Etsy order has no packing slip here; its number opens it on Etsy. The
+  // number itself reads "Etsy 3312345678", so the paper needs no tag to say so.
+  if (isEtsyOrder(order)) {
+    return `${etsyOrderLink(order)}
+      <span class="soft block">${esc(piece.customer)}</span>`;
+  }
   return `<a class="mono" href="/packing-slip?token=${esc(order.token)}">${esc(order.invoiceNumber || order.token)}</a>
       <span class="soft block">${esc(piece.customer)}</span>${
         piece.quoteId ? `<span class="block pc-sheet">${sheetLink(piece.quoteId, 'Quote sheet &nearr;')}</span>` : ''

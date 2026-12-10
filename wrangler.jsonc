@@ -106,6 +106,14 @@
   //            an option list belongs in the same record, not a fourth
   //            namespace. Created 2026-09-14 with
   //             wrangler kv namespace create CATALOG
+  // ETSY     — optional, and NOT bound yet. The Etsy sign-in the dashboard uses
+  //            to read Etsy's orders: an access token that lasts an hour and
+  //            the refresh token that buys the next one. See worker/etsy.js
+  //            and "Etsy orders" in the README. To switch it on:
+  //             wrangler kv namespace create ETSY
+  //            then add  { "binding": "ETSY", "id": "<the id it prints>" }
+  //            to the list below. Without it the dashboard is the website's
+  //            orders only, and the Etsy card says what is missing.
   "kv_namespaces": [
     { "binding": "QUOTES", "id": "272cd3400d3e4eae945bfbe2b16ab43f" },
     { "binding": "RECOVERY", "id": "be611b5493984061803449b43657eec4" },
