@@ -303,10 +303,33 @@ async function findShop(env, tokens) {
  *   'error'        Etsy refused or failed — `error` says how, and `reconnect`
  *                  is true when signing in again is what fixes it
  *
- * `orders` is empty in every state but 'ok', so the caller can spread it into
- * the list without looking.
+ * `orders` is safe to spread into the list in every state. Outside 'ok' it
+ * holds only the orders added from a file (see "from a file" below), which is
+ * none at all unless the shop has uploaded one; `manualCount` says how many of
+ * the orders came that way.
  */
 export async function getEtsyOrders(env) {
+  // Both never throw. The orders added from a file ride along whatever state
+  // the live connection is in — they are the stopgap for when it isn't there.
+  const [live, manual] = await Promise.all([readLiveOrders(env), readManual(env)]);
+
+  // Etsy's own answer wins: an order in both is the same order, and the live
+  // copy knows whether it has shipped since the file was made.
+  const seen = new Set(live.orders.map((o) => o.token));
+  const extra = manual.orders.filter((o) => !seen.has(o.token));
+
+  return {
+    ...live,
+    orders: [...live.orders, ...extra],
+    // Whether a file can be added at all: it only needs the KV namespace.
+    manualReady: Boolean(env?.ETSY),
+    manualCount: extra.length,
+    manualAt: manual.updatedAt,
+  };
+}
+
+/** The live half of getEtsyOrders: Etsy asked directly, with the shop's sign-in. */
+async function readLiveOrders(env) {
   const missing = etsyMissing(env);
   if (missing.length) return { state: 'off', orders: [], missing };
 
@@ -470,6 +493,299 @@ export function normalizeReceipt(receipt) {
   };
 }
 
+/* ------------------------------------------------------------- from a file */
+
+/**
+ * Etsy orders without the connection: the shop downloads the "Order Items"
+ * CSV from Etsy (Shop Manager > Settings > Options > Download Data) and
+ * uploads it on the Etsy card. It exists because Etsy reviews a new API key
+ * before it works, and the bench cannot wait on that.
+ *
+ * The orders are kept in one KV record and come out of getEtsyOrders in the
+ * same shape as live ones, marked `manual: true`. A later file updates the
+ * orders it mentions and leaves the rest alone, so uploading December does not
+ * drop a November order that is still on the bench — and an order shipped
+ * since the last file flips to Shipped when the next one says so.
+ */
+
+const MANUAL_KEY = 'manual';
+
+/** One CSV, generously. A year of orders for a shop this size is a few hundred KB. */
+export const MANUAL_CSV_LIMIT = 2 * 1024 * 1024;
+
+/** Kept at most. Oldest go first; by then they are long shipped. */
+const MANUAL_ORDER_LIMIT = 1500;
+
+async function readManual(env) {
+  if (!env?.ETSY) return { orders: [], updatedAt: '' };
+  try {
+    const raw = await env.ETSY.get(MANUAL_KEY);
+    const record = raw ? JSON.parse(raw) : null;
+    const orders = (Array.isArray(record?.orders) ? record.orders : [])
+      .filter((o) => o && typeof o.token === 'string' && o.token.startsWith('etsy-'));
+    return { orders, updatedAt: String(record?.updatedAt || '') };
+  } catch {
+    return { orders: [], updatedAt: '' };
+  }
+}
+
+function saveManual(env, orders) {
+  const kept = orders
+    .toSorted((a, b) => String(b.creationDate).localeCompare(String(a.creationDate)))
+    .slice(0, MANUAL_ORDER_LIMIT);
+  return env.ETSY.put(MANUAL_KEY, JSON.stringify({ orders: kept, updatedAt: new Date().toISOString() }));
+}
+
+/**
+ * A CSV as rows of cells. Handles what a spreadsheet export actually does:
+ * quoted cells with commas, doubled quotes and line breaks inside them, a
+ * byte-order mark on the first cell, and either kind of line ending.
+ */
+export function parseCsv(text) {
+  const src = String(text || '').replace(/^﻿/, '');
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let quoted = false;
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (quoted) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') { cell += '"'; i++; } else quoted = false;
+      } else cell += ch;
+      continue;
+    }
+    if (ch === '"') quoted = true;
+    else if (ch === ',') { row.push(cell); cell = ''; }
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && src[i + 1] === '\n') i++;
+      row.push(cell); cell = '';
+      rows.push(row); row = [];
+    } else cell += ch;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter((r) => r.some((c) => String(c).trim() !== ''));
+}
+
+/** Etsy escapes what a buyer typed as HTML before putting it in the file. */
+function unescapeHtml(text) {
+  return String(text ?? '')
+    .replace(/&quot;/g, '"').replace(/&#0*39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+}
+
+/**
+ * The Variations cell: "Leather color:Black,Personalization:ENGINE 7, B shift".
+ * Split only at a comma that starts a new "Name:" — what the buyer typed can
+ * have commas of its own, and a comma followed by a space is theirs.
+ */
+export function parseVariations(cell) {
+  const text = unescapeHtml(cell).trim();
+  if (!text) return [];
+  return text.split(/,(?=[^\s,:][^,:]{0,40}:)/)
+    .map((part) => {
+      const at = part.indexOf(':');
+      return at < 0
+        ? { name: 'Option', value: part.trim() }
+        : { name: part.slice(0, at).trim() || 'Option', value: part.slice(at + 1).trim() };
+    })
+    // Etsy writes this in the box when a buyer left Personalization empty.
+    .filter((f) => f.value && !/^not requested on this item\.?$/i.test(f.value));
+}
+
+/** "12/08/26" or "12/08/2026" (month first, as Etsy writes it) at noon UTC. */
+function csvDate(text) {
+  const m = String(text || '').trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/);
+  if (!m) {
+    const d = new Date(String(text || '').trim());
+    return String(text || '').trim() && !isNaN(d) ? d.toISOString() : '';
+  }
+  const year = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+  const d = new Date(Date.UTC(year, Number(m[1]) - 1, Number(m[2]), 12));
+  return isNaN(d) ? '' : d.toISOString();
+}
+
+const dollars = (text) => {
+  const n = Number(String(text ?? '').replace(/[^0-9.\-]/g, ''));
+  return isFinite(n) ? n : 0;
+};
+
+/** The columns this needs, by the names Etsy gives them. The first two are required. */
+const CSV_COLUMNS = {
+  orderId: ['order id'],
+  itemName: ['item name'],
+  saleDate: ['sale date'],
+  quantity: ['quantity'],
+  price: ['price'],
+  itemTotal: ['item total'],
+  discount: ['discount amount'],
+  shipping: ['order shipping'],
+  shippingDiscount: ['shipping discount'],
+  currency: ['currency'],
+  transactionId: ['transaction id'],
+  listingId: ['listing id'],
+  dateShipped: ['date shipped'],
+  shipName: ['ship name'],
+  buyer: ['buyer'],
+  address1: ['ship address1', 'ship address 1'],
+  address2: ['ship address2', 'ship address 2'],
+  city: ['ship city'],
+  state: ['ship state'],
+  zip: ['ship zipcode', 'ship zip'],
+  country: ['ship country'],
+  variations: ['variations'],
+};
+
+/**
+ * Etsy's Order Items CSV as dashboard orders — one row per line item in the
+ * file, gathered back into one order per Order ID.
+ *
+ * Returns { orders, problem }. `problem` is a sentence for the shop when the
+ * file is not that file (the usual mistake is the "Orders" download, which has
+ * no item names in it); `orders` is then empty and nothing should be saved.
+ *
+ * The same decisions as normalizeReceipt, as far as the file allows: the total
+ * leaves out sales tax and is before Etsy's fees; a row with a Date Shipped is
+ * shipped. What the file does not carry is the date Etsy promised the buyer,
+ * so these fall back to the website's lead times, counted from the sale date.
+ */
+export function ordersFromEtsyCsv(text) {
+  const rows = parseCsv(text);
+  if (rows.length < 2) return { orders: [], problem: 'That file has no orders in it.' };
+
+  const header = rows[0].map((h) => String(h).trim().toLowerCase());
+  const col = {};
+  for (const [key, names] of Object.entries(CSV_COLUMNS)) {
+    col[key] = header.findIndex((h) => names.includes(h));
+  }
+  if (col.orderId < 0 || col.itemName < 0) {
+    return {
+      orders: [],
+      problem: 'That does not look like Etsy\'s "Order Items" file — it has no ' +
+        (col.orderId < 0 ? 'Order ID' : 'Item Name') + ' column. On Etsy\'s Download Data page, ' +
+        'pick Order Items (not Orders) and download again.',
+    };
+  }
+
+  const at = (row, key) => (col[key] < 0 ? '' : String(row[col[key]] ?? '').trim());
+  const byId = new Map();
+
+  for (const row of rows.slice(1)) {
+    const id = at(row, 'orderId').replace(/[^0-9A-Za-z_-]/g, '');
+    if (!id) continue;
+
+    let order = byId.get(id);
+    if (!order) {
+      const name = unescapeHtml(at(row, 'shipName') || at(row, 'buyer'));
+      order = {
+        source: 'etsy',
+        manual: true,
+        token: 'etsy-' + id,
+        invoiceNumber: 'Etsy ' + id,
+        etsyUrl: etsyOrderUrl(id),
+        creationDate: csvDate(at(row, 'saleDate')),
+        status: at(row, 'dateShipped') ? 'Shipped' : 'Processed',
+        paymentStatus: 'Paid',
+        currency: (at(row, 'currency') || 'usd').toLowerCase(),
+        // Shipping is repeated on every row of an order; it is counted once.
+        grandTotal: Math.max(0, dollars(at(row, 'shipping')) - dollars(at(row, 'shippingDiscount'))),
+        refundsAmount: 0,
+        email: '',
+        shippingAddress: {
+          fullName: name,
+          address1: unescapeHtml(at(row, 'address1')),
+          address2: unescapeHtml(at(row, 'address2')),
+          city: unescapeHtml(at(row, 'city')),
+          province: at(row, 'state'),
+          postalCode: at(row, 'zip'),
+          country: at(row, 'country'),
+        },
+        items: [],
+        notes: '',
+        shipBy: '',
+        trackingNumber: '',
+        trackingUrl: '',
+      };
+      byId.set(id, order);
+    }
+
+    const quantity = Math.max(1, Math.round(dollars(at(row, 'quantity'))) || 1);
+    const price = dollars(at(row, 'price'));
+    // Item Total is already price × quantity less the discount; without the
+    // column, work it out.
+    const lineTotal = col.itemTotal >= 0 && at(row, 'itemTotal') !== ''
+      ? dollars(at(row, 'itemTotal'))
+      : Math.max(0, price * quantity - dollars(at(row, 'discount')));
+
+    order.items.push({
+      id: 'etsy-' + (at(row, 'listingId') || at(row, 'transactionId') || id),
+      name: clipName(unescapeHtml(at(row, 'itemName'))) || 'Etsy item',
+      quantity,
+      price,
+      totalPrice: lineTotal,
+      customFields: parseVariations(at(row, 'variations')),
+    });
+    order.grandTotal += lineTotal;
+    // Any line still unshipped keeps the whole order on the bench.
+    if (!at(row, 'dateShipped')) order.status = 'Processed';
+  }
+
+  const orders = [...byId.values()].map((o) => ({ ...o, grandTotal: Math.round(o.grandTotal * 100) / 100 }));
+  return orders.length
+    ? { orders, problem: '' }
+    : { orders: [], problem: 'That file has no orders in it.' };
+}
+
+/**
+ * Adds a file's orders to what is kept. Returns what happened, for the card:
+ * how many were new, how many were already there and refreshed, how many of
+ * the file's orders are still to ship.
+ *
+ * An order marked shipped by hand on the dashboard stays shipped even if an
+ * older file is uploaded again afterwards.
+ */
+export async function importEtsyCsv(env, text) {
+  const { orders, problem } = ordersFromEtsyCsv(text);
+  if (problem) return { ok: false, error: problem };
+
+  const existing = await readManual(env);
+  const byToken = new Map(existing.orders.map((o) => [o.token, o]));
+  let added = 0;
+  let updated = 0;
+
+  for (const order of orders) {
+    const before = byToken.get(order.token);
+    if (before) updated += 1; else added += 1;
+    byToken.set(order.token, before?.shippedHere
+      ? { ...order, status: 'Shipped', shippedHere: before.shippedHere }
+      : order);
+  }
+
+  await saveManual(env, [...byToken.values()]);
+  return {
+    ok: true,
+    added,
+    updated,
+    open: orders.filter((o) => byToken.get(o.token).status !== 'Shipped').length,
+  };
+}
+
+/** One hand-added order, shipped on Etsy: off the queue without waiting for a new file. */
+export async function markManualShipped(env, token) {
+  const existing = await readManual(env);
+  const order = existing.orders.find((o) => o.token === token);
+  if (!order) return false;
+  order.status = 'Shipped';
+  order.shippedHere = new Date().toISOString();
+  await saveManual(env, existing.orders);
+  return true;
+}
+
+export async function clearManual(env) {
+  await env.ETSY.delete(MANUAL_KEY);
+}
+
 /* --------------------------------------------------------------- rendering */
 
 /**
@@ -484,14 +800,52 @@ export function etsyOrderLink(order) {
 
 /**
  * What goes across the top of the dashboard when Etsy is connected and the
- * read failed. The numbers under it are the website alone, and a page that
- * looked complete while half the orders were missing is the one thing this
- * must not be.
+ * read failed. A page that looked complete while half the orders were missing
+ * is the one thing this must not be.
  */
 export function etsyBannerText(etsy) {
   if (etsy?.state !== 'error') return '';
-  return 'Etsy orders could not be read just now, so everything below is the website only. ' +
-    (etsy.reconnect ? 'Etsy wants the shop signed in again — see the Etsy card.' : 'Refresh in a minute.');
+  const what = etsy.manualCount
+    ? 'Etsy could not be read just now, so the Etsy orders below are only the ones added from a file. '
+    : 'Etsy orders could not be read just now, so everything below is the website only. ';
+  return what + (etsy.reconnect ? 'Etsy wants the shop signed in again — see the Etsy card.' : 'Refresh in a minute.');
+}
+
+/** The file picker: Etsy's orders without the connection. See "from a file" above. */
+function renderFileBlock(etsy) {
+  if (!etsy.manualReady) return '';
+  // Connected and nothing left over from a file: there is nothing to offer.
+  if (etsy.state === 'ok' && !etsy.manualCount) return '';
+
+  const have = etsy.manualCount
+    ? `<p class="etsyhave"><strong>${etsy.manualCount}</strong> Etsy order${etsy.manualCount === 1 ? '' : 's'}
+        on this dashboard came from a file${etsy.manualAt ? `, last added ${esc(shortDay(etsy.manualAt))}` : ''}.
+        <button type="button" class="btn tiny ghost" id="etsyclear">Remove them all</button></p>`
+    : '';
+
+  if (etsy.state === 'ok') {
+    return `<div class="etsyfile">${have}</div>`;
+  }
+
+  return `<div class="etsyfile">
+      <h3>Add Etsy orders from a file</h3>
+      <p class="hint">No connection needed. On Etsy: <strong>Shop Manager &rarr; Settings &rarr; Options &rarr;
+        Download Data</strong>, choose <strong>Order Items</strong> and the month, and download the CSV. Then pick
+        that file here. The orders go into the tiles, the build list, the ship queue and the order list.
+        Add a newer file any time: it updates the orders it mentions and leaves the rest alone.
+        <a href="https://www.etsy.com/your/shops/me/download" target="_blank" rel="noopener noreferrer">Open Etsy's download page &nearr;</a></p>
+      <div class="panelfoot">
+        <input type="file" id="etsycsv" accept=".csv,text/csv">
+        <button type="button" class="btn" id="etsyadd">Add to the dashboard</button>
+        <span class="soft" id="etsynote" role="status" aria-live="polite"></span>
+      </div>
+      ${have}
+    </div>`;
+}
+
+function shortDay(iso) {
+  const d = new Date(iso);
+  return isNaN(d) ? '' : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'America/New_York' });
 }
 
 /**
@@ -513,47 +867,19 @@ export function renderEtsyCard(etsy, {
   const connect = (label) =>
     `<a class="btn" href="${ETSY_CONNECT_PATH}">${esc(label)}</a>`;
 
-  if (etsy.state === 'off') {
-    return `<section id="etsy" class="card etsycard">
-    ${head('not set up')}
-    <p class="hint">Etsy orders can show here beside the website's. Still needed on the Worker:
-      <strong>${esc((etsy.missing || []).join(', '))}</strong>. The steps are in the README under
-      <em>Etsy orders</em>. Until then this dashboard is the website's orders only.</p>
-  </section>`;
-  }
-
-  if (etsy.state === 'disconnected') {
-    return `<section id="etsy" class="card etsycard">
-    ${head('not connected')}
-    <p class="hint">One click signs the shop in. Etsy will ask you to allow this dashboard to
-      <strong>read</strong> your orders &mdash; it never asks to change anything, and nothing here can.</p>
-    <div class="panelfoot">${connect('Connect Etsy')}</div>
-  </section>`;
-  }
-
-  if (etsy.state === 'error') {
-    return `<section id="etsy" class="card etsycard">
-    ${head('<span class="pill bad">not reading</span>')}
-    <p class="hint">${esc(etsy.error || 'Etsy did not answer.')}</p>
-    <div class="panelfoot">
-      ${connect(etsy.reconnect ? 'Sign in to Etsy again' : 'Reconnect Etsy')}
-      <button type="button" class="btn ghost" id="etsyoff">Disconnect</button>
-    </div>
-  </section>`;
-  }
-
   const mine = (list) => list.filter(isEtsyOrder);
   const figures = (list) => {
     const sales = mine(list).filter(isSale);
     return { count: sales.length, revenue: mine(list).reduce((sum, o) => sum + (worth(o) || 0), 0) };
   };
-  const windowed = figures(inRange);
-  const lifetime = figures(all);
-  const waiting = mine(all).filter(owed).length;
-
-  return `<section id="etsy" class="card etsycard">
-    ${head(`<span class="pill good">connected</span>${etsy.shopName ? ' ' + esc(etsy.shopName) : ''}`)}
-    <table class="mini etsyfigs">
+  // Etsy's share of the numbers above, whenever there are Etsy orders at all —
+  // read live or added from a file.
+  const share = () => {
+    if (!mine(all).length) return '';
+    const windowed = figures(inRange);
+    const lifetime = figures(all);
+    const waiting = mine(all).filter(owed).length;
+    return `<table class="mini etsyfigs">
       <tbody>
         <tr><td>${esc(rangeLabel || 'This window')}</td>
           <td class="num soft">${windowed.count} order${windowed.count === 1 ? '' : 's'}</td>
@@ -568,8 +894,50 @@ export function renderEtsyCard(etsy, {
     </table>
     <p class="hint">These are already counted in the tiles, the chart, the build list, the ship queue and the
       order list above &mdash; this is just Etsy's share of them. Totals leave out the sales tax Etsy collects
-      and keeps, and are before Etsy's fees. Etsy orders ship on Etsy; they leave the queue here once Etsy
+      and keeps, and are before Etsy's fees.</p>`;
+  };
+
+  if (etsy.state === 'off') {
+    return `<section id="etsy" class="card etsycard">
+    ${head(etsy.manualCount ? 'from a file' : 'not set up')}
+    ${share()}
+    ${renderFileBlock(etsy)}
+    <p class="hint">${etsy.manualReady ? 'To have Etsy read on its own instead, the Worker still needs' : `Etsy orders can show here beside the website's. Still needed on the Worker:`}
+      <strong>${esc((etsy.missing || []).join(', '))}</strong>. The steps are in the README under
+      <em>Etsy orders</em>.${etsy.manualReady ? '' : ' Until then this dashboard is the website\'s orders only.'}</p>
+  </section>`;
+  }
+
+  if (etsy.state === 'disconnected') {
+    return `<section id="etsy" class="card etsycard">
+    ${head(etsy.manualCount ? 'from a file' : 'not connected')}
+    ${share()}
+    <p class="hint">One click signs the shop in. Etsy will ask you to allow this dashboard to
+      <strong>read</strong> your orders &mdash; it never asks to change anything, and nothing here can.</p>
+    <div class="panelfoot">${connect('Connect Etsy')}</div>
+    ${renderFileBlock(etsy)}
+  </section>`;
+  }
+
+  if (etsy.state === 'error') {
+    return `<section id="etsy" class="card etsycard">
+    ${head('<span class="pill bad">not reading</span>')}
+    <p class="hint">${esc(etsy.error || 'Etsy did not answer.')}</p>
+    <div class="panelfoot">
+      ${connect(etsy.reconnect ? 'Sign in to Etsy again' : 'Reconnect Etsy')}
+      <button type="button" class="btn ghost" id="etsyoff">Disconnect</button>
+    </div>
+    ${share()}
+    ${renderFileBlock(etsy)}
+  </section>`;
+  }
+
+  return `<section id="etsy" class="card etsycard">
+    ${head(`<span class="pill good">connected</span>${etsy.shopName ? ' ' + esc(etsy.shopName) : ''}`)}
+    ${share() || '<p class="hint">Connected. No Etsy orders yet.</p>'}
+    <p class="hint">Etsy orders ship on Etsy; they leave the queue here once Etsy
       marks them shipped.${etsy.truncated ? ' Only the most recent 1,000 Etsy orders are read.' : ''}</p>
+    ${renderFileBlock(etsy)}
     <div class="panelfoot"><button type="button" class="btn ghost" id="etsyoff">Disconnect</button></div>
   </section>`;
 }
@@ -577,27 +945,72 @@ export function renderEtsyCard(etsy, {
 export const ETSY_STYLES = `
 .etsycard .etsyfigs{max-width:520px;margin-bottom:12px}
 .etsycard .etsyfigs td{padding:7px 0}
+.etsyfile{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
+.etsyfile h3{margin:0 0 8px;font-family:var(--display);text-transform:uppercase;letter-spacing:.08em;font-size:12px}
+.etsyfile .etsyhave{margin:12px 0 0;font-size:12.5px}
 tr.etsyrow .shipcell .soft{display:block;margin-top:5px;font-size:11px}
+tr.etsyrow .shipcell .etsydone{margin-top:6px}
 `;
 
 export const ETSY_SCRIPT = `
 (function(){
-  var off = document.getElementById('etsyoff');
-  if (!off) return;
-  off.addEventListener('click', function(){
-    if (!confirm('Disconnect Etsy? Its orders come off this dashboard until you connect again. Nothing changes on Etsy.')) return;
-    off.disabled = true;
-    fetch('/dashboard/api/etsy/disconnect', {
+  function post(path, body){
+    return fetch(path, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-rawhide-dashboard': '1' },
-      body: '{}'
+      body: JSON.stringify(body || {})
     }).then(function(res){
-      if (!res.ok) throw new Error('failed');
-      location.reload();
-    }).catch(function(){
-      off.disabled = false;
-      alert('Could not disconnect just now. Try again.');
+      return res.json().catch(function(){ return {}; }).then(function(data){
+        if (!res.ok) throw new Error(data.error || 'That did not work. Try again.');
+        return data;
+      });
     });
+  }
+
+  var off = document.getElementById('etsyoff');
+  if (off) off.addEventListener('click', function(){
+    if (!confirm('Disconnect Etsy? Its orders come off this dashboard until you connect again. Nothing changes on Etsy.')) return;
+    off.disabled = true;
+    post('/dashboard/api/etsy/disconnect').then(function(){ location.reload(); })
+      .catch(function(err){ off.disabled = false; alert(err.message); });
+  });
+
+  var add = document.getElementById('etsyadd');
+  var file = document.getElementById('etsycsv');
+  var note = document.getElementById('etsynote');
+  if (add && file) add.addEventListener('click', function(){
+    var picked = file.files && file.files[0];
+    if (!picked) { note.textContent = 'Pick the CSV you downloaded from Etsy first.'; return; }
+    add.disabled = true;
+    note.textContent = 'Reading the file…';
+    picked.text().then(function(text){
+      return post('/dashboard/api/etsy/file', { action: 'add', csv: text });
+    }).then(function(data){
+      note.textContent = data.added + ' new, ' + data.updated + ' updated, ' + data.open + ' still to ship. Loading…';
+      location.hash = 'build';
+      location.reload();
+    }).catch(function(err){
+      add.disabled = false;
+      note.textContent = err.message;
+    });
+  });
+
+  var clear = document.getElementById('etsyclear');
+  if (clear) clear.addEventListener('click', function(){
+    if (!confirm('Take every Etsy order that came from a file off this dashboard? Nothing changes on Etsy, and you can add the file again.')) return;
+    clear.disabled = true;
+    post('/dashboard/api/etsy/file', { action: 'clear' }).then(function(){ location.reload(); })
+      .catch(function(err){ clear.disabled = false; alert(err.message); });
+  });
+
+  document.addEventListener('click', function(event){
+    var done = event.target.closest && event.target.closest('.etsydone');
+    if (!done) return;
+    if (!confirm('Mark ' + done.getAttribute('data-what') + ' as shipped? It comes off the ship queue and the build list here. Nothing changes on Etsy.')) return;
+    done.disabled = true;
+    post('/dashboard/api/etsy/file', { action: 'shipped', token: done.getAttribute('data-etsy') })
+      .then(function(){ location.reload(); })
+      .catch(function(err){ done.disabled = false; alert(err.message); });
   });
 })();
 `;
@@ -644,6 +1057,44 @@ export async function handleEtsyCallback(request, env, url) {
     return sorry('Etsy was not connected.', String(err?.message || err), err instanceof EtsyError ? 400 : 502);
   }
   return new Response(null, { status: 302, headers: { location: '/dashboard#etsy', 'cache-control': 'no-store' } });
+}
+
+/**
+ * POST /dashboard/api/etsy/file — the orders added from Etsy's CSV.
+ *
+ *   { action: 'add', csv }        read a file in
+ *   { action: 'shipped', token }  one of them has gone out
+ *   { action: 'clear' }           take them all off
+ *
+ * Needs only the KV namespace: this is what works before Etsy has issued a key.
+ */
+export async function handleEtsyFile(request, env) {
+  if (!env.ETSY) {
+    return json({ error: 'Etsy storage is not set up on the Worker yet (the ETSY KV namespace).' }, 503);
+  }
+  let body;
+  try {
+    const raw = await request.text();
+    if (raw.length > MANUAL_CSV_LIMIT + 4096) return json({ error: 'That file is too big to be an Etsy order CSV.' }, 413);
+    body = JSON.parse(raw);
+  } catch {
+    return json({ error: 'Bad request.' }, 400);
+  }
+
+  if (body?.action === 'add') {
+    if (typeof body.csv !== 'string' || !body.csv.trim()) return json({ error: 'That file is empty.' }, 400);
+    const result = await importEtsyCsv(env, body.csv);
+    return result.ok ? json(result) : json({ error: result.error }, 400);
+  }
+  if (body?.action === 'shipped') {
+    const found = await markManualShipped(env, String(body.token || ''));
+    return found ? json({ ok: true }) : json({ error: 'That order is not one added from a file.' }, 404);
+  }
+  if (body?.action === 'clear') {
+    await clearManual(env);
+    return json({ ok: true });
+  }
+  return json({ error: 'Unknown action.' }, 400);
 }
 
 /** POST /dashboard/api/etsy/disconnect — forget the sign-in. */

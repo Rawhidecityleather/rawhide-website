@@ -479,11 +479,12 @@ against a change without waiting for a real order.
 
 ## Etsy orders
 
-The dashboard can read the Etsy shop's orders and put them beside the
-website's. It is **off until it is set up** (below), and until then the
-dashboard is the website's orders only, exactly as before.
+The dashboard shows the Etsy shop's orders beside the website's. There are
+two ways they get there: **from a file** you download from Etsy and add on the
+dashboard, which works today, and **a direct connection**, which reads them on
+its own once Etsy has issued a key. Both are below.
 
-Once connected, an Etsy order is an order like any other:
+Either way, an Etsy order is an order like any other:
 
 | Where | What an Etsy order does there |
 |---|---|
@@ -521,9 +522,46 @@ Things to know:
 - **It reads the most recent 1,000 Etsy orders** on each load, and says so on
   the card if there are more.
 
-### One-time setup
+### Adding Etsy orders from a file
 
-Four steps. The first is the slow one: Etsy reviews a new key before it works.
+This works today, with no key from Etsy. It is the stopgap while Etsy reviews
+the key, and it can stay the way you do it if the key never comes.
+
+1. On Etsy: **Shop Manager → Settings → Options → Download Data**. Under
+   Orders, choose **Order Items** (not "Orders": that one has no item names or
+   options in it) and the month, and download the CSV.
+2. On the dashboard, scroll to the **Etsy** card, pick that file, and hit **Add
+   to the dashboard**.
+
+The orders are then in the tiles, the build list, the printed sheet, the ship
+queue and All orders, the same as if Etsy were connected.
+
+- **Add a newer file any time.** It updates the orders it mentions and leaves
+  the rest alone, so adding December does not drop a November order still on
+  the bench. An order that has shipped since the last file flips to Shipped.
+- **Shipped one and don't want to download again?** Its row in the Ship queue
+  has **Shipped — take off**. That takes it off the queue and the build list
+  here. It changes nothing on Etsy, and it stays off even if an older file is
+  added again afterwards.
+- **The ship-by date is the website's lead time**, counted from the sale date:
+  six weeks for a radio strap, three for the rest. The file does not carry the
+  date Etsy showed the buyer. If your Etsy processing times are shorter than
+  the website's, go by Etsy's date for these.
+- **The buyer's note to you is not in the file**, only what they picked and
+  what they typed in the Personalization box. Check the order on Etsy for a
+  message.
+- **Remove them all** on the card takes every file order off the dashboard.
+- Once Etsy is connected, an order that is in both is shown once, from Etsy,
+  and the file is not needed any more.
+
+It has been tested against the columns Etsy documents for that file, not
+against a real download. If a file is refused or an order reads wrong, the
+column names are in `CSV_COLUMNS` in `worker/etsy.js`.
+
+### Connecting Etsy directly (one time)
+
+Three steps left; the storage is already made. The first is the slow one: Etsy
+reviews a new key before it works.
 
 1. **Get a key from Etsy.** Signed in as the shop, go to
    **etsy.com/developers/register** and create an app. Any name; say it is for
@@ -546,21 +584,7 @@ Four steps. The first is the slow one: Etsy reviews a new key before it works.
    npx wrangler secret put ETSY_SHARED_SECRET
    ```
 
-3. **Make the storage.** The sign-in Etsy hands back changes every hour, so it
-   lives in its own KV namespace rather than in a secret.
-
-   ```
-   npx wrangler kv namespace create ETSY
-   ```
-
-   It prints an id. Add this line to the `kv_namespaces` list in
-   `wrangler.jsonc`, with that id, and deploy:
-
-   ```
-   { "binding": "ETSY", "id": "<the id it printed>" }
-   ```
-
-4. **Connect.** Open the dashboard, scroll to the **Etsy** card, hit **Connect
+3. **Connect.** Open the dashboard, scroll to the **Etsy** card, hit **Connect
    Etsy**. Etsy asks you to allow it; say yes, and you land back on the
    dashboard with the orders in.
 
@@ -584,7 +608,7 @@ that treat it differently are the ship queue row and the order row in
 `worker/dashboard.js`, and `orderCell` in `worker/build-list.js`; each swaps
 the packing-slip link for the Etsy link and leaves the Snipcart controls off.
 
-**It has not been run against Etsy itself.** There was no key when it was
+**The direct connection has not been run against Etsy itself.** There was no key when it was
 written, so the `etsy` suite stands Etsy in with fixtures built from Etsy's
 documented shapes. The first real connect is the first real test: if a field
 comes back named differently, `normalizeReceipt` is the one place to fix it.
@@ -1850,7 +1874,7 @@ node worker/tests/run.mjs slip
 | `todo` | the LWFD list: every action and what it refuses, due-date states, the email, the cron step (right hour, once a day, nothing open, mail unset, a failed send retries), the card, and both routes through the real Worker |
 | `customer-mail` | the note to a customer from an order's row: the starters and their [bracket] blanks, the draft's caps, the email with what the shop types escaped and web addresses linked, the send — to the order's address only, a copy BCC'd to the shop inbox, no unsubscribe header — the button and dialog on the dashboard, and the route through the real Worker, including a recipient smuggled into the body being ignored |
 | `build-list` | the dashboard's build list: one row per piece owed and none for anything shipped, cancelled, unpaid or refunded; the same order and the same late badge as the ship queue; grouping by product; every option kept, a `None` included; the same boxed fields as the packing slip; order notes; crew jobs and cash jobs written out from their quote, and what happens when the quote can't be read; text a customer typed can't break the page; a record of an unexpected shape, or a card that throws, costs only that card; `/dashboard` itself through the real Worker with Snipcart stood in for; and the printed sheet: the card's rows in the card's order, the `Holster / sway strap` box on every radio strap, bucket and strap job and on nothing else, no form control and nothing saved, nothing that needs background ink, and `/dashboard/build-print` through the real Worker |
-| `etsy` | Etsy orders on the dashboard, with Etsy stood in for: a receipt reshaped so the existing paid / shipped / refunded tests read it right, tax left out of the total, Etsy's own ship-by date, digital items dropped, long titles clipped; the sign-in asking only to read, keeping the verifier and secret on the Worker, and a callback link that works once; a token refreshed before it runs out; Etsy down or signed out costing only the Etsy rows, with a warning across the top; an Etsy row in the queue, build list, printed sheet and order list with no control that writes to Snipcart; the card in each of its four states; and the dashboard, the sheet, connect, callback and disconnect through the real Worker |
+| `etsy` | Etsy orders on the dashboard, with Etsy stood in for: orders from Etsy's Order Items CSV (quoted cells, one order per Order ID, shipping counted once, what the buyer typed unescaped and boxed, the wrong download refused, a newer file updating without dropping the rest, **Shipped — take off** surviving a re-upload, a live copy of the same order winning); a receipt reshaped so the existing paid / shipped / refunded tests read it right, tax left out of the total, Etsy's own ship-by date, digital items dropped, long titles clipped; the sign-in asking only to read, keeping the verifier and secret on the Worker, and a callback link that works once; a token refreshed before it runs out; Etsy down or signed out costing only the Etsy rows, with a warning across the top; an Etsy row in the queue, build list, printed sheet and order list with no control that writes to Snipcart; the card in each of its four states; and the dashboard, the sheet, connect, callback and disconnect through the real Worker |
 | `worker` | routes through the real fetch handler — auth, the quote API, the public quote page, voiding, the printable sheet, marking a cash job paid, the webhook |
 | `site-content` | the static pages against each other and against CLAUDE.md: no artwork upload is ever `required`; every priced `<select>`'s `data-options` equals the hidden Snipcart button's `customN-options` (Snipcart validates against the button, not the dropdown — a colour added to one and not the other fails at checkout); every stitch list offers the same nine colours and no paint list offers Purple or Grey; form, button, JSON-LD and the visible price agree, and the shop/hats/crews cards charge the product-page price; each product states its lead time; nothing says hand-stitched, leather balm, "only color currently offered" or "both straps"; the red star matches the `required` flag; JSON-LD parses; a snippet names only colours the page offers; the custom hat's write-in colour box is optional, hidden until Custom is picked, and below every dropdown; the sitemap lists every public page |
 

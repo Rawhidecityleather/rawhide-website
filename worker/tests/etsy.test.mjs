@@ -18,6 +18,7 @@ import {
   normalizeReceipt, etsyMoney, isEtsyOrder, etsyMissing, etsyConfigured,
   startEtsyConnect, finishEtsyConnect, getEtsyOrders, disconnectEtsy,
   renderEtsyCard, etsyBannerText, EtsyError,
+  parseCsv, parseVariations, ordersFromEtsyCsv, importEtsyCsv, markManualShipped, clearManual,
   ETSY_CALLBACK_PATH, ETSY_CONNECT_PATH, ETSY_STYLES, ETSY_SCRIPT,
 } from '../etsy.js';
 import {
@@ -589,5 +590,164 @@ export default async function run() {
     const unset = await call(base, ETSY_CONNECT_PATH);
     check('connect with Etsy unset says what is missing instead of redirecting',
       unset.status === 503 && (await unset.text()).includes('ETSY_KEYSTRING'));
+  }
+
+  suite('etsy — orders from a file');
+
+  const HEAD = 'Sale Date,Item Name,Buyer,Quantity,Price,Coupon Code,Coupon Details,Discount Amount,Shipping Discount,' +
+    'Order Shipping,Order Sales Tax,Item Total,Currency,Transaction ID,Listing ID,Date Paid,Date Shipped,Ship Name,' +
+    'Ship Address1,Ship Address2,Ship City,Ship State,Ship Zipcode,Ship Country,Order ID,Variations,Order Type,' +
+    'Listings Type,Payment Type,InPerson Discount,InPerson Location,VAT Paid by Buyer,SKU';
+  const line = (o) => [o.date || '12/08/26', o.item || 'Leather Radio Strap', 'dana_r', o.qty || 1, o.price || '95.00', '', '',
+    o.discount || '0.00', '0.00', o.ship ?? '6.00', '7.07', o.total || '95.00', 'USD', o.tx || '4001', o.listing || '555001',
+    '12/08/26', o.shipped || '', o.name || 'Dana Reyes', '12 Engine Co Rd', '', 'Lakeland', 'FL', '33801', 'United States',
+    o.id, o.variations || '', 'online', 'listing', 'online_cc', '', '', '', '']
+    .map((c) => (/[",\n]/.test(String(c)) ? '"' + String(c).replace(/"/g, '""') + '"' : String(c))).join(',');
+  const csv = '﻿' + [HEAD,
+    line({ id: '3311000001', variations: 'Leather color:Black,Personalization:ENGINE 7, B shift &quot;Doc&quot; <b>' }),
+    line({ id: '3311000001', item: 'Helmet Band', price: '40.00', total: '36.00', discount: '4.00', tx: '4002', listing: '555002', qty: 1 }),
+    line({ id: '3311000002', date: '11/20/26', shipped: '11/28/26', name: 'Sam "Smoke" Ortiz', variations: 'Personalization:Not requested on this item.' }),
+    line({ id: '3311000003', item: 'Glove Strap, firefighter', qty: 2, price: '18.00', total: '36.00', ship: '0.00' }),
+    '', ',,,',
+  ].join('\r\n');
+
+  check('a CSV reads quoted commas, doubled quotes and line breaks',
+    JSON.stringify(parseCsv('a,"b,1","c ""q"""\r\n"line\none",2,\n\n')) === '[["a","b,1","c \\"q\\""],["line\\none","2",""]]');
+  check('variations split only where a new name starts', (() => {
+    const v = parseVariations('Leather color:Black,Personalization:ENGINE 7, B shift,Size:Large');
+    return v.length === 3 && v[1].name === 'Personalization' && v[1].value === 'ENGINE 7, B shift' && v[2].value === 'Large';
+  }));
+  check('an empty Personalization box is dropped',
+    parseVariations('Personalization:Not requested on this item.').length === 0 && parseVariations('').length === 0);
+
+  const fromFile = ordersFromEtsyCsv(csv);
+  const one = fromFile.orders.find((o) => o.token === 'etsy-3311000001');
+  const two = fromFile.orders.find((o) => o.token === 'etsy-3311000002');
+  const three = fromFile.orders.find((o) => o.token === 'etsy-3311000003');
+  check('rows are gathered into one order per Order ID', fromFile.problem === '' && fromFile.orders.length === 3
+    && one.items.length === 2 && one.items[1].name === 'Helmet Band');
+  check('they are Etsy orders, marked as hand-added', fromFile.orders.every((o) => isEtsyOrder(o) && o.manual === true)
+    && one.invoiceNumber === 'Etsy 3311000001' && one.etsyUrl.endsWith('order_id=3311000001'));
+  check('the total is the items plus shipping once, tax left out', one.grandTotal === 137, String(one.grandTotal));
+  check('an unshipped order is owed; one with a ship date is not',
+    needsShipping(one) && countsAsSale(one) && isShipped(two) && !needsShipping(two) && countsAsSale(two));
+  check('the sale date is read month first', one.creationDate.startsWith('2026-12-08') && two.creationDate.startsWith('2026-11-20'));
+  check('with no date from Etsy, ship-by is the website\'s lead time from the sale date',
+    Math.round((orderShipBy(one).getTime() - Date.parse(one.creationDate)) / 86400000) === 42);
+  check('what the buyer typed is unescaped once and boxed',
+    itemFields(one.items[0]).critical[0].value === 'ENGINE 7, B shift "Doc" <b>'
+    && itemFields(one.items[0]).specs[0].value === 'Black');
+  check('name, town and quantity come across', one.shippingAddress.fullName === 'Dana Reyes'
+    && one.shippingAddress.city === 'Lakeland' && one.shippingAddress.province === 'FL'
+    && two.shippingAddress.fullName === 'Sam "Smoke" Ortiz' && three.items[0].quantity === 2
+    && three.items[0].name === 'Glove Strap, firefighter' && three.grandTotal === 36);
+  check('the wrong download is refused with what to pick instead',
+    ordersFromEtsyCsv('Sale Date,Order ID,Full Name\n12/08/26,1,Dana').orders.length === 0
+    && /Order Items/.test(ordersFromEtsyCsv('Sale Date,Order ID,Full Name\n12/08/26,1,Dana').problem)
+    && /no orders/.test(ordersFromEtsyCsv(HEAD).problem) && /no orders/.test(ordersFromEtsyCsv('').problem));
+  check('headers match whatever their case or spacing', ordersFromEtsyCsv(' order id , ITEM NAME \n77,Belt').orders[0].token === 'etsy-77');
+
+  {
+    const e = { ETSY: makeKV() };
+    const first = await importEtsyCsv(e, csv);
+    check('a file is kept: three new, two still to ship', first.ok && first.added === 3 && first.updated === 0 && first.open === 2);
+    const { result, calls } = await withNet([], () => getEtsyOrders(e));
+    check('they come out with no key and no call to Etsy',
+      calls.length === 0 && result.state === 'off' && result.orders.length === 3 && result.manualCount === 3
+      && result.manualReady === true && Boolean(result.manualAt));
+
+    check('one marked shipped here leaves the queue', await markManualShipped(e, 'etsy-3311000001') === true
+      && (await getEtsyOrders(e)).orders.filter(needsShipping).map((o) => o.token).join() === 'etsy-3311000003');
+    check('an order that is not there cannot be marked', await markManualShipped(e, 'etsy-nope') === false);
+    const again = await importEtsyCsv(e, csv);
+    const after = (await getEtsyOrders(e)).orders;
+    check('the same file again updates and adds nothing', again.added === 0 && again.updated === 3 && after.length === 3);
+    check('and does not put the shipped one back on the bench',
+      !needsShipping(after.find((o) => o.token === 'etsy-3311000001')) && again.open === 1);
+    const later = await importEtsyCsv(e, [HEAD, line({ id: '3311000003', item: 'Glove Strap', qty: 2, total: '36.00', ship: '0.00', shipped: '12/10/26' }),
+      line({ id: '3311000009' })].join('\n'));
+    const merged = (await getEtsyOrders(e)).orders;
+    check('a newer file ships what it says shipped, adds what is new, and keeps the rest',
+      later.added === 1 && later.updated === 1 && merged.length === 4
+      && isShipped(merged.find((o) => o.token === 'etsy-3311000003'))
+      && merged.some((o) => o.token === 'etsy-3311000002'));
+    const bad = await importEtsyCsv(e, 'not,a,real\nfile,at,all');
+    check('a file that is not Etsy\'s changes nothing', bad.ok === false && (await getEtsyOrders(e)).orders.length === 4);
+
+    // Connected as well: Etsy's own copy of an order replaces the file's.
+    const both = { ...etsyEnv(), ETSY: e.ETSY };
+    await connected(both);
+    const { result: mixedResult } = await withNet(
+      [etsyReceipts([receipt(3311000009, 1, { is_shipped: true }), receipt(3399, 1)])], () => getEtsyOrders(both));
+    const dupe = mixedResult.orders.filter((o) => o.token === 'etsy-3311000009');
+    check('live and from a file together: no order twice, and Etsy\'s copy wins',
+      mixedResult.state === 'ok' && dupe.length === 1 && !dupe[0].manual && isShipped(dupe[0])
+      && mixedResult.orders.length === 5 && mixedResult.manualCount === 3);
+
+    await clearManual(e);
+    check('removing them all leaves none', (await getEtsyOrders(e)).orders.length === 0);
+    await e.ETSY.put('manual', '{broken');
+    check('a garbled record reads as none rather than failing', (await getEtsyOrders(e)).orders.length === 0);
+  }
+
+  {
+    const fileStats = analyze([siteOrder, ...fromFile.orders], 'all');
+    const fileEtsy = { state: 'off', orders: fromFile.orders, missing: ['ETSY_KEYSTRING', 'ETSY_SHARED_SECRET'],
+      manualReady: true, manualCount: 3, manualAt: new Date().toISOString() };
+    const fileHtml = renderDashboard(fileStats, { etsy: fileEtsy });
+    const fileQueue = section(fileHtml, 'queue');
+    const fileRow = fileQueue.split('<tr').find((r) => r.includes('Etsy 3311000001')) || '';
+    const fileCard = section(fileHtml, 'etsy');
+    check('a hand-added order is on the build list with its stamp text boxed, escaped',
+      section(fileHtml, 'build').includes('ENGINE 7, B shift &quot;Doc&quot; &lt;b&gt;') && !fileHtml.includes('"Doc" <b>'));
+    check('and on the printed sheet', renderBuildSheet(fileStats.queue, []).includes('Etsy 3311000001'));
+    check('its queue row has the take-off button, and still nothing that writes to Snipcart',
+      fileRow.includes('class="btn tiny ghost etsydone" data-etsy="etsy-3311000001"') && fileRow.includes('Ship on Etsy')
+      && !fileRow.includes('data-token') && !fileRow.includes('shipform') && !fileRow.includes('class="sel"'));
+    check('a live Etsy row has no take-off button', !queue.includes('etsydone'));
+    check('the card offers the file picker and says how many came from one',
+      fileCard.includes('id="etsycsv"') && fileCard.includes('id="etsyadd"') && fileCard.includes('<strong>3</strong> Etsy orders')
+      && fileCard.includes('id="etsyclear"') && fileCard.includes('from a file'));
+    check('with Etsy\'s share of the numbers', /All time<\/td>\s*<td class="num soft">3 orders/.test(fileCard));
+    check('without the storage there is no picker to offer',
+      !renderEtsyCard({ state: 'off', orders: [], missing: ['the ETSY KV namespace'], manualReady: false }).includes('etsycsv'));
+    check('connected with nothing from a file: no picker either',
+      !renderEtsyCard({ ...okEtsy, manualReady: true, manualCount: 0 }).includes('etsycsv')
+      && !renderEtsyCard({ ...okEtsy, manualReady: true, manualCount: 0 }).includes('etsyclear'));
+    check('not connected yet: both the Connect button and the picker',
+      renderEtsyCard({ state: 'disconnected', orders: [], manualReady: true, manualCount: 0 }).includes('etsycsv')
+      && renderEtsyCard({ state: 'disconnected', orders: [], manualReady: true, manualCount: 0 }).includes('Connect Etsy'));
+    check('a failed live read with file orders says those are what is showing',
+      etsyBannerText({ state: 'error', manualCount: 2 }).includes('only the ones added from a file'));
+  }
+
+  {
+    const kvOnly = { ...base, ETSY: makeKV() };
+    const DASH = { 'x-rawhide-dashboard': '1', 'content-type': 'application/json' };
+    const send = (body, headers = DASH) => call(kvOnly, '/dashboard/api/etsy/file', { method: 'POST', body: JSON.stringify(body), headers });
+
+    check('the file route is behind the login', (await worker.fetch(new Request(ORIGIN + '/dashboard/api/etsy/file',
+      { method: 'POST', body: '{}' }), kvOnly, { waitUntil() {} })).status === 401);
+    check('and refuses a post without the dashboard header', (await send({ action: 'add', csv }, {})).status === 403);
+    const addRes = await send({ action: 'add', csv });
+    const addBody = await addRes.json();
+    check('adding a file through the Worker', addRes.status === 200 && addBody.added === 3 && addBody.open === 2);
+    check('a file that is not Etsy\'s is a 400 with the reason',
+      (await send({ action: 'add', csv: 'a,b\n1,2' })).status === 400 && (await send({ action: 'add', csv: '' })).status === 400);
+    check('an unknown action is refused', (await send({ action: 'drop-table' })).status === 400);
+
+    const { result: pageRes, calls } = await withNet([snipcart([siteOrder])], () => call(kvOnly, '/dashboard'));
+    const livePage = await pageRes.text();
+    check('the dashboard then shows them with no Etsy key at all, asking Etsy nothing',
+      pageRes.status === 200 && section(livePage, 'build').includes('Etsy 3311000001')
+      && section(livePage, 'queue').includes('Etsy 3311000003') && calls.every((c) => c.url.hostname === 'app.snipcart.com'));
+    const { result: printRes } = await withNet([snipcart([siteOrder])], () => call(kvOnly, '/dashboard/build-print'));
+    check('and so does the printed build sheet', (await printRes.text()).includes('Etsy 3311000001'));
+
+    check('marking one shipped through the Worker', (await send({ action: 'shipped', token: 'etsy-3311000001' })).status === 200
+      && (await send({ action: 'shipped', token: 'etsy-0' })).status === 404);
+    check('clearing through the Worker', (await send({ action: 'clear' })).status === 200 && !kvOnly.ETSY.store.has('manual'));
+    check('with no storage bound the route says so', (await call(base, '/dashboard/api/etsy/file',
+      { method: 'POST', body: '{"action":"clear"}', headers: DASH })).status === 503);
   }
 }
