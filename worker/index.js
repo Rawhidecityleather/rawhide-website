@@ -36,6 +36,9 @@
  *   POST /dashboard/api/todo/send    email the open list now
  *   POST /dashboard/api/alerts/push-test   one test push to the shop's phone
  *   POST /dashboard/api/alerts/mail-test   one test email, says who carried it
+ *   GET  /dashboard/etsy/connect     send the shop to Etsy to sign in (read-only)
+ *   GET  /dashboard/etsy/callback    Etsy sends it back here with the sign-in
+ *   POST /dashboard/api/etsy/disconnect   forget the Etsy sign-in
  *   POST /dashboard/hooks/snipcart   webhook: tracking -> Shipped, paid -> quote
  *   GET  /packing-slip?token=…       printable slip / build sheet
  *   GET  /logo/<key>                 customer artwork for a custom stamp
@@ -68,6 +71,9 @@
  *                     ships to the browser.
  *   SLIP_USER       — username for the browser login prompt
  *   SLIP_PASS       — password for the browser login prompt
+ *   ETSY_KEYSTRING, ETSY_SHARED_SECRET — optional. The Etsy app's key, so the
+ *                     dashboard can read Etsy's orders beside the website's.
+ *                     Also needs the ETSY KV namespace. See worker/etsy.js.
  *   RESEND_API_KEY  — all of the site's own email goes through Resend first.
  *                     See worker/mailer.js.
  *   BREVO_KEY       — the backup when Resend refuses a message. See
@@ -133,6 +139,10 @@ import {
 } from './expenses.js';
 import { handleEmail, readRaw, MAX_EMAIL_BYTES } from './email-in.js';
 import { sendShippedEmail, sendTestShippedEmail } from './shipped-mail.js';
+import {
+  getEtsyOrders, handleEtsyConnect, handleEtsyCallback, handleEtsyDisconnect,
+  ETSY_CONNECT_PATH, ETSY_CALLBACK_PATH, ETSY_STYLES, ETSY_SCRIPT,
+} from './etsy.js';
 import {
   sendCustomerEmail, sendTestCustomerEmail, checkDraft, CUSTOMER_MAIL_STYLES, CUSTOMER_MAIL_SCRIPT,
 } from './customer-mail.js';
@@ -599,6 +609,12 @@ async function route(path, request, env, url) {
     if (path === '/dashboard/api/todo/send') return await handleTodoSendPost(request, env);
     if (path === '/dashboard/api/alerts/push-test') return await handleAlertsTest(request, env, handlePushTest);
     if (path === '/dashboard/api/alerts/mail-test') return await handleAlertsTest(request, env, handleMailTest);
+    if (path === ETSY_CONNECT_PATH) return await handleEtsyConnect(request, env, url);
+    if (path === ETSY_CALLBACK_PATH) return await handleEtsyCallback(request, env, url);
+    if (path === '/dashboard/api/etsy/disconnect') {
+      if (!fromDashboard(request)) return json({ error: 'Bad request.' }, 403);
+      return await handleEtsyDisconnect(request, env);
+    }
     if (path === '/packing-slip') return await handleSlip(request, env, url);
     return notFound();
   } catch (err) {
@@ -806,8 +822,12 @@ async function handleDashboard(request, env, url) {
   if (request.method !== 'GET') return json({ error: 'Use GET.' }, 405);
 
   const range = url.searchParams.get('range') || DEFAULT_RANGE;
-  const [{ orders, truncated }, quotes, receipts, promo, catalog, todos] = await Promise.all([
+  const [{ orders: siteOrders, truncated }, etsy, quotes, receipts, promo, catalog, todos] = await Promise.all([
     getAllOrders(env),
+    // Etsy's orders, already in Snipcart's shape. Never throws and never holds
+    // the page up on a failure: off, not connected or broken all come back as
+    // an empty list with the reason, and the card says which. See getEtsyOrders.
+    getEtsyOrders(env),
     // A missing KV binding shouldn't take the whole dashboard down — the
     // quotes card just renders empty until it's wired up.
     env.QUOTES ? listQuotes(env).catch(() => []) : Promise.resolve([]),
@@ -822,6 +842,7 @@ async function handleDashboard(request, env, url) {
     // The LWFD list. Never throws - see getTodos.
     getTodos(env),
   ]);
+  const orders = [...siteOrders, ...etsy.orders];
   const saleProducts = extraSaleProducts(catalog);
   // Snipcart's copy of the sale rule, so the card shows what is really there.
   // One extra call, only while a rule is live, and null on any failure.
@@ -859,11 +880,12 @@ async function handleDashboard(request, env, url) {
     todoMailReady: mailerConfigured(env),
     mailReady: mailerConfigured(env),
     alerts: alertsState(env),
+    etsy,
   }), {
     styles: DASHBOARD_STYLES + BUILD_STYLES + TODO_STYLES + PROMO_STYLES + RECOVERY_STYLES + COUPON_STYLES +
-      ALERTS_STYLES + CUSTOMER_MAIL_STYLES,
+      ALERTS_STYLES + CUSTOMER_MAIL_STYLES + ETSY_STYLES,
     script: DASHBOARD_SCRIPT + BUILD_SCRIPT + TODO_SCRIPT + promoScript(saleProducts) + RECOVERY_SCRIPT +
-      COUPON_SCRIPT + ALERTS_SCRIPT + CUSTOMER_MAIL_SCRIPT,
+      COUPON_SCRIPT + ALERTS_SCRIPT + CUSTOMER_MAIL_SCRIPT + ETSY_SCRIPT,
   });
 }
 
@@ -880,12 +902,14 @@ async function handleDashboard(request, env, url) {
 async function handleBuildPrint(request, env, url) {
   if (request.method !== 'GET') return json({ error: 'Use GET.' }, 405);
 
-  const [{ orders }, quotes] = await Promise.all([
+  const [{ orders: siteOrders }, etsy, quotes] = await Promise.all([
     getAllOrders(env),
+    // Etsy's too, or the paper would be missing work the screen lists.
+    getEtsyOrders(env),
     // The same rule as the dashboard: no quotes is a thinner list, not no list.
     env.QUOTES ? listQuotes(env).catch(() => []) : Promise.resolve([]),
   ]);
-  const { queue } = analyze(orders, DEFAULT_RANGE);
+  const { queue } = analyze([...siteOrders, ...etsy.orders], DEFAULT_RANGE);
   const cashWaiting = cashJobsWaiting(quotes);
   // Never throws — see loadBuildQuotes.
   const buildQuotes = await loadBuildQuotes(env, queue, cashWaiting);

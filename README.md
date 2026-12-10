@@ -166,7 +166,8 @@ pattern.
 Live at **rawhidecityleather.com/dashboard**. Same login as the packing slip.
 It reads every order out of Snipcart and gives you four things: what you've
 made, what's still to build, what still has to ship, and a way to get tracking
-numbers back in without touching Snipcart's dashboard.
+numbers back in without touching Snipcart's dashboard. It can read the Etsy
+shop's orders in beside them: see [Etsy orders](#etsy-orders).
 
 Bookmark it. It's `noindex` and behind a password, so nobody finds it on their
 own.
@@ -475,6 +476,118 @@ just stay live until it expires.
 The same page keeps a history of every hook sent, with the request and the
 response side by side, and a **Send this hook again** button for replaying one
 against a change without waiting for a real order.
+
+## Etsy orders
+
+The dashboard can read the Etsy shop's orders and put them beside the
+website's. It is **off until it is set up** (below), and until then the
+dashboard is the website's orders only, exactly as before.
+
+Once connected, an Etsy order is an order like any other:
+
+| Where | What an Etsy order does there |
+|---|---|
+| The tiles and the chart | Counted. Net revenue, Orders, Average order, Awaiting shipment, Lifetime, the monthly bars and Top products all include Etsy. |
+| Build list | Listed, one row per piece, with what the buyer picked. What they typed in Etsy's **Personalization** box is boxed, the same as stamped text. It is on the printed sheet too, with the `Holster / sway strap` box on a radio strap. |
+| Ship queue | Listed, sorted in with everything else by ship-by date. Its row has one button, **Ship on Etsy**. |
+| All orders | Listed, with `Paid · Etsy` in the Payment column. The filter chips count it. |
+| The Etsy card | At the bottom: whether it is connected, and Etsy's share of the numbers above. |
+
+Its order number reads `Etsy 3312345678` and opens that order on Etsy in a new
+tab.
+
+Things to know:
+
+- **It only reads.** The sign-in asks Etsy for permission to read orders and
+  nothing else, so nothing on the dashboard can ship, refund, message or
+  change anything on Etsy.
+- **Etsy orders ship on Etsy.** Their rows have no tick box for the Pirate Ship
+  sheet, no tracking form, no **Hand delivered** and no **Email** button. Every
+  one of those writes to Snipcart, which has never heard of the order. Buy the
+  label on Etsy (or mark it shipped there) and the order drops off the queue
+  here the next time the page loads.
+- **The ship-by date is Etsy's**, the one it showed the buyer, not the
+  website's lead times. If Etsy gives no date the website's lead time is used.
+- **The total is what the buyer paid less the sales tax.** Etsy collects that
+  tax and sends it to the state itself; it never reaches the shop. Etsy's own
+  fees are **not** taken off, the same way Stripe's are not taken off a website
+  order. So an Etsy total here is a little under the order total Etsy shows,
+  and a little over what Etsy deposits.
+- **A digital item** on an Etsy order is left off. There is nothing to build.
+- **Listing titles are clipped** at about 70 characters so a row stays a row.
+- **If Etsy can't be read**, a line across the top of the dashboard says the
+  numbers below are the website only, and the Etsy card says why. The rest of
+  the page carries on. It never shows half the orders without saying so.
+- **It reads the most recent 1,000 Etsy orders** on each load, and says so on
+  the card if there are more.
+
+### One-time setup
+
+Four steps. The first is the slow one: Etsy reviews a new key before it works.
+
+1. **Get a key from Etsy.** Signed in as the shop, go to
+   **etsy.com/developers/register** and create an app. Any name; say it is for
+   reading your own shop's orders into your own dashboard. When it asks for a
+   **callback URL**, enter exactly:
+
+   ```
+   https://rawhidecityleather.com/dashboard/etsy/callback
+   ```
+
+   Etsy compares it letter for letter: `https`, no `www`, no slash on the end.
+   The key shows as pending until Etsy approves it. When it has, the app's page
+   at **etsy.com/developers/your-apps** shows a **keystring** and a **shared
+   secret**.
+
+2. **Give both to the Worker.** Each command asks for the value; paste it in.
+
+   ```
+   npx wrangler secret put ETSY_KEYSTRING
+   npx wrangler secret put ETSY_SHARED_SECRET
+   ```
+
+3. **Make the storage.** The sign-in Etsy hands back changes every hour, so it
+   lives in its own KV namespace rather than in a secret.
+
+   ```
+   npx wrangler kv namespace create ETSY
+   ```
+
+   It prints an id. Add this line to the `kv_namespaces` list in
+   `wrangler.jsonc`, with that id, and deploy:
+
+   ```
+   { "binding": "ETSY", "id": "<the id it printed>" }
+   ```
+
+4. **Connect.** Open the dashboard, scroll to the **Etsy** card, hit **Connect
+   Etsy**. Etsy asks you to allow it; say yes, and you land back on the
+   dashboard with the orders in.
+
+The Etsy card says which of these is still missing, by name, until all are done.
+
+### If it stops
+
+Etsy's sign-in lasts as long as it keeps being used. Left untouched for about
+ninety days it lapses, and Etsy can also end it on its side. Either way the
+card says **Sign in to Etsy again**; hit it and it is back. **Disconnect** on
+the card forgets the sign-in here and changes nothing on Etsy.
+
+### Where it lives
+
+`worker/etsy.js`: the sign-in, the reader, and `normalizeReceipt`, which turns
+one Etsy receipt into the same record Snipcart hands over. That is why the
+rest of the dashboard needed so little changed: `isPaid`, `needsShipping`,
+`netRevenue` and the others in `worker/snipcart.js` answer for an Etsy order
+without knowing it is one. What marks it is `source: 'etsy'`. The three places
+that treat it differently are the ship queue row and the order row in
+`worker/dashboard.js`, and `orderCell` in `worker/build-list.js`; each swaps
+the packing-slip link for the Etsy link and leaves the Snipcart controls off.
+
+**It has not been run against Etsy itself.** There was no key when it was
+written, so the `etsy` suite stands Etsy in with fixtures built from Etsy's
+documented shapes. The first real connect is the first real test: if a field
+comes back named differently, `normalizeReceipt` is the one place to fix it.
 
 ## Quotes for crew and station orders
 
@@ -1737,6 +1850,7 @@ node worker/tests/run.mjs slip
 | `todo` | the LWFD list: every action and what it refuses, due-date states, the email, the cron step (right hour, once a day, nothing open, mail unset, a failed send retries), the card, and both routes through the real Worker |
 | `customer-mail` | the note to a customer from an order's row: the starters and their [bracket] blanks, the draft's caps, the email with what the shop types escaped and web addresses linked, the send — to the order's address only, a copy BCC'd to the shop inbox, no unsubscribe header — the button and dialog on the dashboard, and the route through the real Worker, including a recipient smuggled into the body being ignored |
 | `build-list` | the dashboard's build list: one row per piece owed and none for anything shipped, cancelled, unpaid or refunded; the same order and the same late badge as the ship queue; grouping by product; every option kept, a `None` included; the same boxed fields as the packing slip; order notes; crew jobs and cash jobs written out from their quote, and what happens when the quote can't be read; text a customer typed can't break the page; a record of an unexpected shape, or a card that throws, costs only that card; `/dashboard` itself through the real Worker with Snipcart stood in for; and the printed sheet: the card's rows in the card's order, the `Holster / sway strap` box on every radio strap, bucket and strap job and on nothing else, no form control and nothing saved, nothing that needs background ink, and `/dashboard/build-print` through the real Worker |
+| `etsy` | Etsy orders on the dashboard, with Etsy stood in for: a receipt reshaped so the existing paid / shipped / refunded tests read it right, tax left out of the total, Etsy's own ship-by date, digital items dropped, long titles clipped; the sign-in asking only to read, keeping the verifier and secret on the Worker, and a callback link that works once; a token refreshed before it runs out; Etsy down or signed out costing only the Etsy rows, with a warning across the top; an Etsy row in the queue, build list, printed sheet and order list with no control that writes to Snipcart; the card in each of its four states; and the dashboard, the sheet, connect, callback and disconnect through the real Worker |
 | `worker` | routes through the real fetch handler — auth, the quote API, the public quote page, voiding, the printable sheet, marking a cash job paid, the webhook |
 | `site-content` | the static pages against each other and against CLAUDE.md: no artwork upload is ever `required`; every priced `<select>`'s `data-options` equals the hidden Snipcart button's `customN-options` (Snipcart validates against the button, not the dropdown — a colour added to one and not the other fails at checkout); every stitch list offers the same nine colours and no paint list offers Purple or Grey; form, button, JSON-LD and the visible price agree, and the shop/hats/crews cards charge the product-page price; each product states its lead time; nothing says hand-stitched, leather balm, "only color currently offered" or "both straps"; the red star matches the `required` flag; JSON-LD parses; a snippet names only colours the page offers; the custom hat's write-in colour box is optional, hidden until Custom is picked, and below every dropdown; the sitemap lists every public page |
 

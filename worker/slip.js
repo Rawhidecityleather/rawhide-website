@@ -183,8 +183,10 @@ export const SLIP_SCRIPT = `
  * and the piece is scrap, so they print in a callout instead of the spec grid.
  * Deliberately narrow: must catch "Text on belt" and "Stamped text" without
  * catching "Text color", "Text outline color" or "Text paint color".
+ * "Personalization" is Etsy's name for the box a buyer types their text into;
+ * no website product has a field called that. See worker/etsy.js.
  */
-const CRITICAL_FIELD = /stamp|artwork|^message$|^notes$|^patch details$|^text on /i;
+const CRITICAL_FIELD = /stamp|artwork|^message$|^notes$|^patch details$|^text on |^personali[sz]ation$/i;
 
 /**
  * Shorter labels for the callout only. The field names customers pick at

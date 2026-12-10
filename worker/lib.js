@@ -99,6 +99,13 @@ export function shipBy(item, orderDate) {
  * the queue does not call that order late at three.
  */
 export function orderShipBy(order) {
+  // An order that arrives with its own promise keeps it. Etsy shows the buyer
+  // a ship-by date of its own, and that is the one the shop is held to — see
+  // normalizeReceipt in worker/etsy.js. Nothing from Snipcart carries this.
+  if (order?.shipBy) {
+    const own = new Date(order.shipBy);
+    if (!isNaN(own)) return own;
+  }
   const dates = (order?.items || [])
     .map((item) => shipBy(item, order.creationDate)?.due)
     .filter(Boolean);

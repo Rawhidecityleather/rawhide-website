@@ -2,7 +2,9 @@
  * Order dashboard — what came in, what it's worth, and what still has to go out
  * the door.
  *
- * Everything is server-rendered from one pass over the Snipcart order list. The
+ * Everything is server-rendered from one pass over the order list: Snipcart's,
+ * with Etsy's orders folded in when Etsy is connected (worker/etsy.js hands
+ * them over already in Snipcart's shape, marked `source: 'etsy'`). The
  * only client-side JavaScript handles selection, the Pirate Ship export,
  * posting tracking numbers back, and the note to a customer (see
  * worker/customer-mail.js).
@@ -34,6 +36,9 @@ import { renderAlertsCard } from './alerts-card.js';
 import { renderBuildCard } from './build-list.js';
 import { SLIP_LIST_KEY } from './slip.js';
 import { mailButton, renderMailDialog } from './customer-mail.js';
+import {
+  isEtsyOrder, etsyOrderLink, etsyBannerText, renderEtsyCard,
+} from './etsy.js';
 
 const RANGES = [
   { key: '30d', label: 'Last 30 days', compare: 'vs prior 30 days' },
@@ -113,8 +118,8 @@ export function analyze(orders, requestedRange, { cashJobs = [] } = {}) {
     return t >= start && t <= end;
   });
 
-  // Money only. The lists above stay pure Snipcart orders — the queue and the
-  // order table place cash jobs themselves.
+  // Money only. The lists above stay real orders, the website's and Etsy's —
+  // the queue and the order table place cash jobs themselves.
   const sales = [
     ...sorted,
     ...cashJobs.map((quote) => ({ cashJob: quote, creationDate: quote.paidAt })),
@@ -253,6 +258,10 @@ export function renderDashboard(stats, {
   // Full quote records for the crew jobs on the bench, by id, so the build
   // list can write out their lines. Without them it links to the sheet.
   buildQuotes = new Map(),
+  // What getEtsyOrders said: off, not connected, read, or failed. Its orders
+  // are already in `stats`; this is only for the card and the warning. Null
+  // draws neither, which is what every caller that predates Etsy passes.
+  etsy = null,
 } = {}) {
   const rangeLabel = rangeInfo(stats.rangeKey).label;
 
@@ -274,12 +283,14 @@ export function renderDashboard(stats, {
     saleLive: isLive(promo),
     leftCarts: recovery ? recovery.carts.length : 0,
     openTodos: todos ? todos.items.filter((i) => !i.done).length : 0,
+    etsy: Boolean(etsy),
     active: 'orders',
   })}
   <main class="main">
     ${renderTopbar(stats, rangeLabel)}
     <div class="pad">
       ${truncated ? banner('Showing the most recent 2,000 orders. Lifetime totals above that are not counted.') : ''}
+      ${etsyBannerText(etsy) ? banner(etsyBannerText(etsy)) : ''}
       ${renderTodoCard(todos, { ready: todosReady, mailReady: todoMailReady })}
       ${renderKpis(stats, rangeLabel, cashWaiting.length)}
       <div class="split">
@@ -294,6 +305,10 @@ export function renderDashboard(stats, {
       ${recovery ? renderRecoveryCard(recovery) : ''}
       ${renderCouponCard(coupons, { ready: couponsReady })}
       ${renderOrders(stats.inRange, rangeLabel, cashInRange, mailReady)}
+      ${renderEtsyCard(etsy, {
+        inRange: stats.inRange, all: stats.orders, rangeLabel,
+        isSale: countsAsSale, worth: netRevenue, owed: needsShipping,
+      })}
       ${alerts ? renderAlertsCard(alerts) : ''}
     </div>
   </main>
@@ -312,6 +327,8 @@ ${renderMailDialog()}`;
  */
 export function renderRail({
   queueCount = 0, openQuotes = 0, toCheck = 0, saleLive = false, leftCarts = 0, openTodos = 0,
+  // The Etsy link only shows on the dashboard itself, where the card is.
+  etsy = false,
   active = 'orders',
 } = {}) {
   const link = (href, label, badge, key = 'orders') =>
@@ -337,6 +354,7 @@ export function renderRail({
       ${link(base + '#recovery', 'Cart recovery', leftCarts || null)}
       ${link(base + '#coupon', 'One-off coupon')}
       ${link(base + '#orders', 'All orders')}
+      ${etsy ? link(base + '#etsy', 'Etsy') : ''}
       ${link(base + '#alerts', 'Alerts & email')}
       ${link('/dashboard/products', 'Products', null, 'products')}
       ${link('/dashboard/expenses', 'Receipts', toCheck || null, 'expenses')}
@@ -559,7 +577,30 @@ function renderQueue(queue, cashJobs = [], mailReady = true) {
       .map((i) => `${i.quantity || 1}&times; ${esc(i.name || '')}`)
       .join('<br>');
 
-    return `<tr data-token="${esc(order.token)}" data-address="${attr(pirateShipAddressBlock(order))}">
+    // An Etsy order is on the list so it gets built on time, but it ships on
+    // Etsy: no tick box for the Pirate Ship sheet, no tracking form, no email
+    // button. Every one of those writes to Snipcart, which has never heard of
+    // this order. The row is deliberately not given a data-token for the same
+    // reason — the script can't act on a row it can't find.
+    if (isEtsyOrder(order)) {
+      return `<tr class="etsyrow">
+      <td class="pick"></td>
+      <td class="c-order">${etsyOrderLink(order)}</td>
+      <td class="c-placed nowrap" data-label="Placed">${esc(tinyDate(order.creationDate))}</td>
+      <td class="c-due nowrap" data-label="Ship by">${renderDue(order)}</td>
+      <td class="c-cust">${esc(a.fullName || a.name || '')}
+        <span class="soft block">${esc([a.city, a.province].filter(Boolean).join(', '))}</span></td>
+      <td class="c-items items">${items}</td>
+      <td class="c-weight num soft nowrap" data-label="Weight">&mdash;</td>
+      <td class="c-total num strong" data-label="Total">${esc(money(grandTotal(order), order.currency))}</td>
+      <td class="shipcell">
+        <a class="btn tiny" href="${esc(order.etsyUrl || '#')}" target="_blank" rel="noopener noreferrer">Ship on Etsy &nearr;</a>
+        <span class="soft">Leaves this list once Etsy marks it shipped.</span>
+      </td>
+    </tr>`;
+    }
+
+    return `<tr data-token=""${esc(order.token)}" data-address="${attr(pirateShipAddressBlock(order))}">
       <td class="pick"><input type="checkbox" class="sel" value="${esc(order.token)}"
         aria-label="Select order ${esc(order.invoiceNumber || order.token)}"></td>
       <td class="c-order"><a class="mono" href="/packing-slip?token=${esc(order.token)}">${esc(order.invoiceNumber || order.token)}</a></td>
@@ -631,7 +672,7 @@ function renderQueue(queue, cashJobs = [], mailReady = true) {
       <span class="cardnote">${waiting}${queue.length ? ' &middot; soonest deadline first' : ''}</span>
     </div>
 
-    ${queue.length ? `<div class="bulkbar">
+    ${queue.some((o) => !isEtsyOrder(o)) ? `<div class="bulkbar">
       <label class="allbox"><input type="checkbox" id="selall"> Select all</label>
       <span class="selcount" id="selcount">0 selected</span>
       <span class="spacer"></span>
@@ -1025,6 +1066,23 @@ function renderOrders(allOrders, rangeLabel, cashJobs = [], mailReady = true) {
 
     // Refunded and cancelled orders start hidden — see ACTIVE_BUCKETS below.
     const startsHidden = bucket === 'refunded' || bucket === 'cancelled';
+
+    // Same columns, same buckets, so the filter chips count it like any
+    // other. What it leaves out is what only works on a Snipcart order: the
+    // packing slip, the Email button and Undo.
+    if (isEtsyOrder(order)) {
+      const number = String(order.trackingNumber || '').trim();
+      return `<tr data-bucket="${bucket}" data-refund="${refund}"${startsHidden ? ' hidden' : ''}>
+      <td>${etsyOrderLink(order)}</td>
+      <td class="nowrap">${esc(shortDate(order.creationDate))}</td>
+      <td>${esc(a.fullName || a.name || '')}</td>
+      <td class="num">${esc(String((order.items || []).reduce((n, i) => n + (Number(i.quantity) || 1), 0)))}</td>
+      <td class="num strong">${esc(money(grandTotal(order), order.currency))}</td>
+      <td>${statusPill(order)}${refundTag}</td>
+      <td class="soft">${esc(order.paymentStatus || '')} &middot; Etsy</td>
+      <td>${number ? `<span class="mono">${esc(number)}</span>` : '<span class="soft">&mdash;</span>'}</td>
+    </tr>`;
+    }
 
     return `<tr data-bucket="${bucket}" data-refund="${refund}"${startsHidden ? ' hidden' : ''}>
       <td><a class="mono" href="/packing-slip?token=${esc(order.token)}">${esc(order.invoiceNumber || order.token)}</a></td>
