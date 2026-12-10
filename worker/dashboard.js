@@ -595,7 +595,13 @@ function renderQueue(queue, cashJobs = [], mailReady = true) {
       <td class="c-total num strong" data-label="Total">${esc(money(grandTotal(order), order.currency))}</td>
       <td class="shipcell">
         <a class="btn tiny" href="${esc(order.etsyUrl || '#')}" target="_blank" rel="noopener noreferrer">Ship on Etsy &nearr;</a>
-        <span class="soft">Leaves this list once Etsy marks it shipped.</span>
+        ${order.manual
+          // Added from a file, so nothing here hears when Etsy ships it. The
+          // button is how it comes off; the next file would do it as well.
+          ? `<button type="button" class="btn tiny ghost etsydone" data-etsy="${esc(order.token)}"
+              data-what="${attr(String(order.invoiceNumber || order.token))}"
+              title="Shipped it on Etsy? Takes it off the queue and the build list here.">Shipped &mdash; take off</button>`
+          : '<span class="soft">Leaves this list once Etsy marks it shipped.</span>'}
       </td>
     </tr>`;
     }

@@ -106,14 +106,13 @@
   //            an option list belongs in the same record, not a fourth
   //            namespace. Created 2026-09-14 with
   //             wrangler kv namespace create CATALOG
-  // ETSY     — optional, and NOT bound yet. The Etsy sign-in the dashboard uses
-  //            to read Etsy's orders: an access token that lasts an hour and
-  //            the refresh token that buys the next one. See worker/etsy.js
-  //            and "Etsy orders" in the README. To switch it on:
+  // ETSY     — Etsy's orders on the dashboard. Two records: `manual`, the
+  //            orders added from Etsy's CSV on the Etsy card, and `tokens`,
+  //            the Etsy sign-in once the shop is connected (an access token
+  //            that lasts an hour and the refresh token that buys the next
+  //            one). See worker/etsy.js and "Etsy orders" in the README.
+  //            Created 2026-12-10 with
   //             wrangler kv namespace create ETSY
-  //            then add  { "binding": "ETSY", "id": "<the id it prints>" }
-  //            to the list below. Without it the dashboard is the website's
-  //            orders only, and the Etsy card says what is missing.
   "kv_namespaces": [
     { "binding": "QUOTES", "id": "272cd3400d3e4eae945bfbe2b16ab43f" },
     { "binding": "RECOVERY", "id": "be611b5493984061803449b43657eec4" },
@@ -125,7 +124,9 @@
     // Customer accounts: the accounts, signed-in sessions, sign-in codes and
     // the birthday index. See worker/accounts.js. Created 2026-10-18 with
     //   wrangler kv namespace create ACCOUNTS
-    { "binding": "ACCOUNTS", "id": "233a98ad886d450eabb3208aae244c10" }
+    { "binding": "ACCOUNTS", "id": "233a98ad886d450eabb3208aae244c10" },
+    // Etsy orders: the ones added from a file, and the sign-in. See above.
+    { "binding": "ETSY", "id": "bfb62b5076bf44b7b47998491cc5e733" }
   ],
   // LOGOS    — customer artwork for custom stamp work. Created with
   //             wrangler r2 bucket create rawhide-logo-uploads

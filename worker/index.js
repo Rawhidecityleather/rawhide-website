@@ -40,6 +40,7 @@
  *   GET  /dashboard/etsy/connect     send the shop to Etsy to sign in (read-only)
  *   GET  /dashboard/etsy/callback    Etsy sends it back here with the sign-in
  *   POST /dashboard/api/etsy/disconnect   forget the Etsy sign-in
+ *   POST /dashboard/api/etsy/file    Etsy orders from its CSV: add, mark shipped, clear
  *   POST /dashboard/hooks/snipcart   webhook: tracking -> Shipped, paid -> quote
  *   GET  /packing-slip?token=…       printable slip / build sheet
  *   GET  /logo/<key>                 customer artwork for a custom stamp
@@ -142,7 +143,7 @@ import { handleEmail, readRaw, MAX_EMAIL_BYTES } from './email-in.js';
 import { sendShippedEmail, sendTestShippedEmail } from './shipped-mail.js';
 import { sendDeliveredEmail, sendTestDeliveredEmail } from './delivered-mail.js';
 import {
-  getEtsyOrders, handleEtsyConnect, handleEtsyCallback, handleEtsyDisconnect,
+  getEtsyOrders, handleEtsyConnect, handleEtsyCallback, handleEtsyDisconnect, handleEtsyFile,
   ETSY_CONNECT_PATH, ETSY_CALLBACK_PATH, ETSY_STYLES, ETSY_SCRIPT,
 } from './etsy.js';
 import {
@@ -614,6 +615,10 @@ async function route(path, request, env, url) {
     if (path === '/dashboard/api/alerts/mail-test') return await handleAlertsTest(request, env, handleMailTest);
     if (path === ETSY_CONNECT_PATH) return await handleEtsyConnect(request, env, url);
     if (path === ETSY_CALLBACK_PATH) return await handleEtsyCallback(request, env, url);
+    if (path === '/dashboard/api/etsy/file') {
+      if (!fromDashboard(request)) return json({ error: 'Bad request.' }, 403);
+      return await handleEtsyFile(request, env);
+    }
     if (path === '/dashboard/api/etsy/disconnect') {
       if (!fromDashboard(request)) return json({ error: 'Bad request.' }, 403);
       return await handleEtsyDisconnect(request, env);
